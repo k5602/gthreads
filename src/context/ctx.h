@@ -10,28 +10,29 @@ extern "C"
 #endif
 
     /*
-     * Custom context for cooperative switching on x86_64.
-     * Layout: 8 callee-saved GP registers + pointer to the FPU area.
+     * Cooperative context for x86_64 System V ABI.
      *
-     * regs layout:
+     * regs layout (offsets 0..56):
      *   [0] RBX  [1] RBP  [2] R12  [3] R13
      *   [4] R14  [5] R15  [6] RSP  [7] RIP
      *
-     * fp_state_area is NULL for FPU-free contexts (scheduler), else points at
-     * fp_state_buf. buf holds a full XSAVE area when CPU+OS support it, else a
-     * legacy 512-byte FXSAVE area. Oversized XSAVE areas fail init.
+     * System V AMD64 ABI marks all XMM/YMM/ZMM and x87 data registers as
+     * caller-saved; only MXCSR (offset 64) and x87 FCW (offset 68) are
+     * callee-saved across cooperative calls.
      */
     typedef struct
     {
         void *regs[8];
-        void *fp_state_area;
-        _Alignas(64) uint8_t fp_state_buf[16384];
+        uint32_t mxcsr;
+        uint16_t fcw;
+        uint16_t _pad;
     } gth_ctx_t;
 
+    _Static_assert(sizeof(gth_ctx_t) == 72, "gth_ctx_t layout must match ctx_x86_64.S");
+
     /*
-     * Save current context into `from`, restore from `to`.
-     * `to` must have been initialized by gth_ctx_make or a previous gth_ctx_swap.
-     * Returns when resumed; does not return when switching to a fresh context.
+     * Save current context into `from` (skipped if `from` is NULL), then
+     * restore from `to`. Returns when `from` is resumed.
      */
     void gth_ctx_swap(gth_ctx_t *from, gth_ctx_t *to);
 
@@ -42,9 +43,6 @@ extern "C"
      * stack_top:  top of usable stack (16-byte aligned)
      * entry:      function to call on first entry (receives slot_index as arg)
      * slot_index: argument passed to entry function
-     *
-     * After gth_ctx_swap to this context, execution begins at entry(slot_index).
-     * The entry function must not return.
      */
     void gth_ctx_make(gth_ctx_t *ctx, void *stack_top, void (*entry)(size_t), size_t slot_index);
 

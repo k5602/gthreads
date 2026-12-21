@@ -113,6 +113,7 @@ target_link_libraries(bench_semaphore gthreads)
 if(CLANG_FORMAT_BIN)
 	set(GTHREADS_FORMAT_FILES
 								include/gthreads/gthreads.h
+								src/context/ctx.h
 								src/internal/runtime_state.h
 								src/sync/wait_queue.h
 								src/trace/trace_format.h
@@ -129,6 +130,7 @@ if(CLANG_FORMAT_BIN)
 								src/trace/replay.c
 								src/trace/fuzz.c
 								tests/test_main.c
+								tests/test_support.h
 								tests/test_api_validation.c
 								tests/test_runtime.c
 								tests/test_context.c

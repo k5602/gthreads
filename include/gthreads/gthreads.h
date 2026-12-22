@@ -44,32 +44,25 @@ extern "C"
      * Runtime configuration passed to gth_runtime_init(). All fields are
      * copied; the caller may discard the struct after initialization.
      *
-     * Defaults are applied for any zero-valued fields that have meaningful
-     * non-zero defaults (e.g., stack_size_bytes).
+     * stack_size_bytes must be in [16 KiB, 64 MiB] and quantum_us must be > 0.
      */
     typedef struct
     {
-        size_t stack_size_bytes;        /**< Stack size per thread in bytes */
+        size_t stack_size_bytes;        /**< Stack size per thread in bytes (16 KiB - 64 MiB) */
         gth_sched_policy_t policy;      /**< Scheduler policy */
-        uint32_t quantum_us;            /**< Time quantum in microseconds (RR only) */
-        uint32_t replay_seed;           /**< Seed for deterministic replay PRNG */
-        int enable_deterministic_trace; /**< Enable deterministic trace timestamps */
-        int enable_schedule_fuzzing;    /**< Enable schedule fuzzing mode */
+        uint32_t quantum_us;            /**< Reserved time quantum in microseconds (must be > 0) */
+        uint32_t replay_seed;           /**< Seed for deterministic fuzz PRNG */
+        int enable_deterministic_trace; /**< Reserved flag */
+        int enable_schedule_fuzzing;    /**< Start runtime in schedule fuzzing mode */
     } gth_runtime_config_t;
 
     /**
      * Thread creation attributes. Pass NULL to gth_thread_create() for
-     * default attributes. All zero-initialized fields use built-in defaults.
-     *
-     * The `name` field is for debugging purposes only. It is stored by the
-     * user but never read by the runtime implementation. It may be used in
-     * future versions for diagnostic output or trace annotations. Callers
-     * should treat it as a convenience tag that has no effect on thread
-     * behavior or scheduling.
+     * default attributes.
      */
     typedef struct
     {
-        gth_tid_t tid;     /**< Out-only: filled by gth_thread_create() after creation */
+        gth_tid_t tid;     /**< Reserved (unused; TID is returned via out_tid) */
         uint32_t priority; /**< Thread priority (higher = more urgent, SCHED_PRIORITY only) */
         const char *name;  /**< Debug-only name tag; never consumed by the runtime */
     } gth_thread_attr_t;
@@ -118,9 +111,10 @@ extern "C"
      * Must be called exactly once before any other gthreads function. Copies
      * the config struct internally; the caller retains ownership.
      *
-     * \param[in] config  Runtime configuration. NULL selects built-in defaults.
+     * \param[in] config  Runtime configuration. Must not be NULL.
      *
      * \retval GTH_OK      Runtime initialized successfully.
+     * \retval GTH_EINVAL  \p config is NULL or contains out-of-range values.
      * \retval GTH_ESTATE  Runtime is already initialized.
      * \retval GTH_ENOMEM  Memory allocation failed during initialization.
      */
@@ -129,9 +123,9 @@ extern "C"
     /**
      * \brief Shut down the threading runtime and release all resources.
      *
-     * Blocks until all threads have finished. After return, the runtime may
-     * be re-initialized with gth_runtime_init(). All outstanding TIDs and
-     * synchronization object handles become invalid.
+     * Immediately frees all thread stacks and resets runtime state; callers
+     * should join live threads before shutting down. After return, the runtime
+     * may be re-initialized with gth_runtime_init().
      *
      * \retval GTH_OK      Shutdown completed.
      * \retval GTH_ESTATE  Runtime was not initialized.
@@ -146,8 +140,7 @@ extern "C"
      * \brief Create a new thread and add it to the ready queue.
      *
      * The new thread begins execution at function \p fn with argument \p arg
-     * as soon as the scheduler selects it. If \p attr is non-NULL, its tid
-     * field is filled with the assigned TID.
+     * as soon as the scheduler selects it.
      *
      * \param[out] out_tid  Receives the TID of the newly created thread.
      * \param[in]  attr     Thread attributes, or NULL for defaults.
@@ -235,14 +228,15 @@ extern "C"
      * \brief Acquire the mutex, blocking if it is already held.
      *
      * If the mutex is held by another thread, the calling thread blocks
-     * until the owner releases it. A thread that already holds the mutex
-     * must not lock it again (deadlock).
+     * until the owner releases it. Re-locking a mutex already owned by the
+     * calling thread returns GTH_EBUSY.
      *
      * \param[in,out] m  Pointer to the mutex.
      *
      * \retval GTH_OK       Mutex acquired.
      * \retval GTH_EINVAL   \p m is NULL.
-     * \retval GTH_ESTATE   Runtime not initialized.
+     * \retval GTH_EBUSY    Caller already owns the mutex.
+     * \retval GTH_ESTATE   Runtime not initialized or mutex uninitialized.
      */
     gth_status_t gth_mutex_lock(gth_mutex_t *m);
 
@@ -428,11 +422,10 @@ extern "C"
     /**
      * \brief Stop recording and flush the trace to disk.
      *
-     * Flushes any buffered trace events and closes the trace file. If no
-     * trace is active, this is a no-op returning GTH_OK.
+     * Flushes any buffered trace events and closes the trace file.
      *
      * \retval GTH_OK      Trace stopped and flushed.
-     * \retval GTH_ESTATE  Runtime not initialized.
+     * \retval GTH_ESTATE  Runtime not initialized or no trace active.
      */
     gth_status_t gth_trace_stop(void);
 
@@ -508,7 +501,7 @@ extern "C"
      * \brief Set the perturbation rate for the schedule fuzzer.
      *
      * The rate is a percentage from 0 (disabled) to 100 (perturb every
-     * decision after warmup). Values are clamped to [0, 100].
+     * decision after warmup). Values above 100 return GTH_EINVAL.
      *
      * \param[in] rate  New perturbation rate in percent.
      *

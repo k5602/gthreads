@@ -235,3 +235,37 @@ void test_sem_rejects_null(void **state)
     assert_int_equal(gth_sem_post(NULL), GTH_EINVAL);
     assert_int_equal(gth_sem_destroy(NULL), GTH_EINVAL);
 }
+
+static void *cancelable_sem_waiter_fn(void *arg)
+{
+    gth_sem_t *s = (gth_sem_t *)arg;
+    gth_sem_wait(s);
+    return (void *)0x1;
+}
+
+void test_sem_cancel_blocked_waiter_preserves_token(void **state)
+{
+    (void)state;
+
+    gth_runtime_config_t cfg = gth_test_make_rr_config(12);
+    gth_sem_t s;
+    gth_tid_t waiter = 0U;
+    void *retval = (void *)0x1;
+
+    assert_int_equal(gth_runtime_init(&cfg), GTH_OK);
+    assert_int_equal(gth_sem_init(&s, 0U), GTH_OK);
+
+    assert_int_equal(gth_thread_create(&waiter, NULL, cancelable_sem_waiter_fn, &s), GTH_OK);
+    assert_int_equal(gth_thread_yield(), GTH_OK);
+
+    assert_int_equal(gth_thread_cancel(waiter), GTH_OK);
+    assert_int_equal(gth_thread_join(waiter, &retval), GTH_OK);
+    assert_null(retval);
+
+    /* Post must increment count (not wake the canceled waiter), so main can wait without blocking.
+     */
+    assert_int_equal(gth_sem_post(&s), GTH_OK);
+    assert_int_equal(gth_sem_wait(&s), GTH_OK);
+    assert_int_equal(gth_sem_destroy(&s), GTH_OK);
+    assert_int_equal(gth_runtime_shutdown(), GTH_OK);
+}

@@ -88,17 +88,17 @@ gth_status_t gth_scheduler_set_mode(gth_scheduler_mode_t mode)
         return GTH_ESTATE;
     }
 
-    if (state->mode == GTH_MODE_RECORD && state->trace != NULL)
+    if (state->trace != NULL)
     {
         gth_trace_cleanup();
     }
 
-    if (state->mode == GTH_MODE_REPLAY && state->replay != NULL)
+    if (state->replay != NULL)
     {
         gth_replay_cleanup();
     }
 
-    if (state->mode == GTH_MODE_FUZZ && state->fuzz != NULL)
+    if (state->fuzz != NULL)
     {
         gth_fuzz_cleanup();
     }

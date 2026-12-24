@@ -289,3 +289,46 @@ void test_mutex_cancel_blocked_waiter_cleans_queue(void **state)
     assert_int_equal(gth_mutex_destroy(&g_test_mutex), GTH_OK);
     assert_int_equal(gth_runtime_shutdown(), GTH_OK);
 }
+
+static void *mutex_handoff_waiter_fn(void *arg)
+{
+    int *acquired = (int *)arg;
+    assert_int_equal(gth_mutex_lock(&g_test_mutex), GTH_OK);
+    *acquired = 1;
+    assert_int_equal(gth_mutex_unlock(&g_test_mutex), GTH_OK);
+    return NULL;
+}
+
+void test_mutex_cancel_woken_waiter_wakes_next(void **state)
+{
+    (void)state;
+
+    gth_runtime_config_t cfg = gth_test_make_rr_config(46);
+    gth_tid_t w1 = 0U;
+    gth_tid_t w2 = 0U;
+    int got1 = 0;
+    int got2 = 0;
+
+    assert_int_equal(gth_runtime_init(&cfg), GTH_OK);
+    assert_int_equal(gth_mutex_init(&g_test_mutex), GTH_OK);
+    assert_int_equal(gth_mutex_lock(&g_test_mutex), GTH_OK);
+
+    assert_int_equal(gth_thread_create(&w1, NULL, mutex_handoff_waiter_fn, &got1), GTH_OK);
+    assert_int_equal(gth_thread_create(&w2, NULL, mutex_handoff_waiter_fn, &got2), GTH_OK);
+
+    /* Let both waiters block on g_test_mutex. */
+    assert_int_equal(gth_thread_yield(), GTH_OK);
+    assert_int_equal(gth_thread_yield(), GTH_OK);
+
+    /* Unlock hands ownership to w1; canceling w1 before it runs must forward to w2. */
+    assert_int_equal(gth_mutex_unlock(&g_test_mutex), GTH_OK);
+    assert_int_equal(gth_thread_cancel(w1), GTH_OK);
+
+    assert_int_equal(gth_thread_join(w1, NULL), GTH_OK);
+    assert_int_equal(gth_thread_join(w2, NULL), GTH_OK);
+    assert_int_equal(got1, 0);
+    assert_int_equal(got2, 1);
+
+    assert_int_equal(gth_mutex_destroy(&g_test_mutex), GTH_OK);
+    assert_int_equal(gth_runtime_shutdown(), GTH_OK);
+}

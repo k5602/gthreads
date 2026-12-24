@@ -70,12 +70,16 @@ gth_status_t gth_mutex_lock(gth_mutex_t *m)
             return GTH_ESTATE;
         }
 
-        while (impl->locked != 0U)
+        while (impl->locked != 0U && impl->owner != self)
         {
             gth_wq_enqueue(&impl->wq, my_slot);
             gth_trace_mutex_wait(self, (const void *)m);
             gth_thread_block_reason(GTH_BLOCK_REASON_MUTEX);
         }
+
+        gth_thread_record_t *current = &gth_runtime_state()->threads[my_slot];
+        current->handoff_kind = GTH_HANDOFF_NONE;
+        current->handoff_sync = NULL;
     }
 
     impl->locked = 1U;
@@ -126,21 +130,66 @@ gth_status_t gth_mutex_unlock(gth_mutex_t *m)
         return GTH_ESTATE;
     }
 
-    impl->locked = 0U;
-    impl->owner = 0U;
+    if (!gth_wq_is_empty(&impl->wq))
+    {
+        uint8_t waiter_slot = gth_wq_dequeue(&impl->wq);
+        if (waiter_slot != GTH_WQ_NONE)
+        {
+            /* Transfer ownership directly so destroy rejects EBUSY and cancel can forward it. */
+            gth_thread_record_t *waiter = &gth_runtime_state()->threads[waiter_slot];
+            impl->locked = 1U;
+            impl->owner = waiter->tid;
+            waiter->handoff_kind = GTH_HANDOFF_MUTEX;
+            waiter->handoff_sync = (void *)m;
+            gth_trace_mutex_wake(self, (const void *)m);
+            gth_thread_unblock_slot((size_t)waiter_slot);
+        }
+        else
+        {
+            impl->locked = 0U;
+            impl->owner = 0U;
+        }
+    }
+    else
+    {
+        impl->locked = 0U;
+        impl->owner = 0U;
+    }
+
+    gth_trace_mutex_unlock(self, (const void *)m);
+    return GTH_OK;
+}
+
+void gth_mutex_cancel_handoff(gth_mutex_t *m, gth_tid_t canceled_tid)
+{
+    if (m == NULL)
+    {
+        return;
+    }
+
+    gth_mutex_impl_t *impl = gth_mutex_impl(m);
+    if (impl->initialized == 0U || impl->locked == 0U || impl->owner != canceled_tid)
+    {
+        return;
+    }
 
     if (!gth_wq_is_empty(&impl->wq))
     {
         uint8_t waiter_slot = gth_wq_dequeue(&impl->wq);
         if (waiter_slot != GTH_WQ_NONE)
         {
-            gth_trace_mutex_wake(self, (const void *)m);
+            gth_thread_record_t *waiter = &gth_runtime_state()->threads[waiter_slot];
+            impl->owner = waiter->tid;
+            waiter->handoff_kind = GTH_HANDOFF_MUTEX;
+            waiter->handoff_sync = (void *)m;
+            gth_trace_mutex_wake(canceled_tid, (const void *)m);
             gth_thread_unblock_slot((size_t)waiter_slot);
+            return;
         }
     }
 
-    gth_trace_mutex_unlock(self, (const void *)m);
-    return GTH_OK;
+    impl->locked = 0U;
+    impl->owner = 0U;
 }
 
 gth_status_t gth_mutex_destroy(gth_mutex_t *m)

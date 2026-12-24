@@ -309,8 +309,23 @@ gth_status_t gth_thread_cancel(gth_tid_t tid)
         gth_wq_remove(thread->wait_queue, thread->slot_index);
     }
 
+    gth_handoff_kind_t handoff_kind = thread->handoff_kind;
+    void *handoff_sync = thread->handoff_sync;
+    thread->handoff_kind = GTH_HANDOFF_NONE;
+    thread->handoff_sync = NULL;
+
     thread->state = GTH_THREAD_CANCELED;
     thread->retval = NULL;
+
+    if (handoff_kind == GTH_HANDOFF_MUTEX && handoff_sync != NULL)
+    {
+        gth_mutex_cancel_handoff((gth_mutex_t *)handoff_sync, tid);
+    }
+    else if (handoff_kind == GTH_HANDOFF_SEM && handoff_sync != NULL)
+    {
+        gth_sem_cancel_handoff((gth_sem_t *)handoff_sync);
+    }
+
     gth_thread_wake_joiners(state, thread);
 
     /* Self-cancel exits immediately rather than returning to canceled code. */

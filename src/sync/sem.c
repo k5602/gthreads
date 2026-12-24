@@ -8,6 +8,7 @@ typedef struct
 {
     uint32_t initialized;
     uint32_t count;
+    uint32_t pending_handoffs;
     gth_wait_queue_t wq;
 } gth_sem_impl_t;
 
@@ -62,6 +63,17 @@ gth_status_t gth_sem_wait(gth_sem_t *s)
         gth_wq_enqueue(&impl->wq, my_slot);
         gth_trace_sem_wait(gth_thread_self(), (const void *)s, 0U);
         gth_thread_block_reason(GTH_BLOCK_REASON_SEM);
+
+        gth_thread_record_t *current = &gth_runtime_state()->threads[my_slot];
+        if (current->handoff_kind == GTH_HANDOFF_SEM && current->handoff_sync == (void *)s)
+        {
+            current->handoff_kind = GTH_HANDOFF_NONE;
+            current->handoff_sync = NULL;
+            if (impl->pending_handoffs > 0U)
+            {
+                impl->pending_handoffs -= 1U;
+            }
+        }
     }
     else
     {
@@ -90,6 +102,10 @@ gth_status_t gth_sem_post(gth_sem_t *s)
         uint8_t waiter_slot = gth_wq_dequeue(&impl->wq);
         if (waiter_slot != GTH_WQ_NONE)
         {
+            gth_thread_record_t *waiter = &gth_runtime_state()->threads[waiter_slot];
+            waiter->handoff_kind = GTH_HANDOFF_SEM;
+            waiter->handoff_sync = (void *)s;
+            impl->pending_handoffs += 1U;
             gth_trace_sem_wake(gth_thread_self(), (const void *)s);
             gth_thread_unblock_slot((size_t)waiter_slot);
         }
@@ -107,6 +123,45 @@ gth_status_t gth_sem_post(gth_sem_t *s)
     return GTH_OK;
 }
 
+void gth_sem_cancel_handoff(gth_sem_t *s)
+{
+    if (s == NULL)
+    {
+        return;
+    }
+
+    gth_sem_impl_t *impl = gth_sem_impl(s);
+    if (impl->initialized == 0U)
+    {
+        return;
+    }
+
+    if (impl->pending_handoffs > 0U)
+    {
+        impl->pending_handoffs -= 1U;
+    }
+
+    if (!gth_wq_is_empty(&impl->wq))
+    {
+        uint8_t waiter_slot = gth_wq_dequeue(&impl->wq);
+        if (waiter_slot != GTH_WQ_NONE)
+        {
+            gth_thread_record_t *waiter = &gth_runtime_state()->threads[waiter_slot];
+            waiter->handoff_kind = GTH_HANDOFF_SEM;
+            waiter->handoff_sync = (void *)s;
+            impl->pending_handoffs += 1U;
+            gth_trace_sem_wake(gth_thread_self(), (const void *)s);
+            gth_thread_unblock_slot((size_t)waiter_slot);
+            return;
+        }
+    }
+
+    if (impl->count < UINT32_MAX)
+    {
+        impl->count += 1U;
+    }
+}
+
 gth_status_t gth_sem_destroy(gth_sem_t *s)
 {
     if (s == NULL)
@@ -120,7 +175,7 @@ gth_status_t gth_sem_destroy(gth_sem_t *s)
         return GTH_ESTATE;
     }
 
-    if (!gth_wq_is_empty(&impl->wq))
+    if (!gth_wq_is_empty(&impl->wq) || impl->pending_handoffs != 0U)
     {
         return GTH_EBUSY;
     }

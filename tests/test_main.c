@@ -37,11 +37,13 @@ void test_mutex_rejects_null(void **state);
 void test_mutex_high_contention_over_52_threads(void **state);
 void test_mutex_main_owner_cannot_be_unlocked_by_green_thread(void **state);
 void test_mutex_cancel_blocked_waiter_cleans_queue(void **state);
+void test_mutex_cancel_woken_waiter_wakes_next(void **state);
 void test_sem_producer_consumer(void **state);
 void test_sem_fifo_wake_order(void **state);
 void test_sem_count_tracks_correctly(void **state);
 void test_sem_rejects_null(void **state);
 void test_sem_cancel_blocked_waiter_preserves_token(void **state);
+void test_sem_cancel_woken_waiter_preserves_token_and_wakes_next(void **state);
 void test_cond_wait_signal_single(void **state);
 void test_cond_broadcast_wakes_all(void **state);
 void test_cond_signal_no_waiters_is_noop(void **state);
@@ -56,6 +58,7 @@ void test_fuzz_same_seed_same_behavior(void **state);
 void test_fuzz_different_seed_different_behavior(void **state);
 void test_fuzz_public_api_config_and_stats(void **state);
 void test_replay_end_to_end_and_divergence(void **state);
+void test_trace_and_replay_clean_up_fuzz_mode(void **state);
 void test_trace_start_stop_cycle(void **state);
 void test_trace_rejects_invalid_paths(void **state);
 void test_scheduler_mode_transitions(void **state);
@@ -96,11 +99,13 @@ int main(void)
         cmocka_unit_test(test_mutex_high_contention_over_52_threads),
         cmocka_unit_test(test_mutex_main_owner_cannot_be_unlocked_by_green_thread),
         cmocka_unit_test(test_mutex_cancel_blocked_waiter_cleans_queue),
+        cmocka_unit_test(test_mutex_cancel_woken_waiter_wakes_next),
         cmocka_unit_test(test_sem_producer_consumer),
         cmocka_unit_test(test_sem_fifo_wake_order),
         cmocka_unit_test(test_sem_count_tracks_correctly),
         cmocka_unit_test(test_sem_rejects_null),
         cmocka_unit_test(test_sem_cancel_blocked_waiter_preserves_token),
+        cmocka_unit_test(test_sem_cancel_woken_waiter_preserves_token_and_wakes_next),
         cmocka_unit_test(test_cond_wait_signal_single),
         cmocka_unit_test(test_cond_broadcast_wakes_all),
         cmocka_unit_test(test_cond_signal_no_waiters_is_noop),
@@ -115,6 +120,7 @@ int main(void)
         cmocka_unit_test(test_fuzz_different_seed_different_behavior),
         cmocka_unit_test(test_fuzz_public_api_config_and_stats),
         cmocka_unit_test(test_replay_end_to_end_and_divergence),
+        cmocka_unit_test(test_trace_and_replay_clean_up_fuzz_mode),
         cmocka_unit_test(test_trace_start_stop_cycle),
         cmocka_unit_test(test_trace_rejects_invalid_paths),
         cmocka_unit_test(test_scheduler_mode_transitions),

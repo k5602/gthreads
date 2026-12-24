@@ -38,6 +38,13 @@ extern "C"
         void *guard_page;
     } gth_stack_allocation_t;
 
+    typedef enum
+    {
+        GTH_HANDOFF_NONE = 0,
+        GTH_HANDOFF_MUTEX,
+        GTH_HANDOFF_SEM
+    } gth_handoff_kind_t;
+
     typedef struct
     {
         gth_tid_t tid;
@@ -53,6 +60,9 @@ extern "C"
         uint8_t wait_prev;
         uint8_t wait_next;
         gth_wait_queue_t *wait_queue;
+        /* Pending wake handoff when woken from mutex/sem but not yet resumed. */
+        gth_handoff_kind_t handoff_kind;
+        void *handoff_sync;
         /* Green threads blocked in gth_thread_join() for this thread. */
         gth_wait_queue_t join_wq;
     } gth_thread_record_t;
@@ -161,6 +171,8 @@ extern "C"
     void gth_wq_enqueue(gth_wait_queue_t *wq, size_t slot_index);
     uint8_t gth_wq_dequeue(gth_wait_queue_t *wq);
     int gth_wq_remove(gth_wait_queue_t *wq, size_t slot_index);
+    void gth_mutex_cancel_handoff(gth_mutex_t *m, gth_tid_t canceled_tid);
+    void gth_sem_cancel_handoff(gth_sem_t *s);
 
     /* Trace system */
     gth_status_t gth_trace_init(void);

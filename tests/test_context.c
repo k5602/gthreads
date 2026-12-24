@@ -145,10 +145,8 @@ void test_stack_guard_overflow_is_detected(void **state)
 
     int status = 0;
     assert_int_equal(waitpid(pid, &status, 0), pid);
-    /* Guard page must fault the child (SIGSEGV natively, or non-zero exit under ASan handler). */
-    int faulted = (WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV) ||
-                  (WIFEXITED(status) && WEXITSTATUS(status) != 0);
-    assert_true(faulted);
+    /* SIG_DFL was restored in the child, so guard-page violation must terminate with SIGSEGV. */
+    assert_true(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
 }
 
 void test_join_rejects_null_tid(void **state)

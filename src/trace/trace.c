@@ -209,6 +209,16 @@ gth_status_t gth_trace_start(const char *trace_path)
         return GTH_ENOMEM;
     }
 
+    /* Clean up any previously active replay or fuzz subsystem for exclusive mode transition */
+    if (state->replay != NULL)
+    {
+        gth_replay_cleanup();
+    }
+    if (state->fuzz != NULL)
+    {
+        gth_fuzz_cleanup();
+    }
+
     state->trace->start_time = gth_trace_timestamp();
     state->trace->active = 1;
     state->mode = GTH_MODE_RECORD;
@@ -520,17 +530,21 @@ gth_status_t gth_replay_from(const char *trace_path)
         return GTH_EINVAL;
     }
 
-    /* Clean up any active trace before switching to replay mode */
-    if (state->trace != NULL)
-    {
-        gth_trace_cleanup();
-    }
-
-    /* Initialize replay subsystem */
+    /* Initialize replay subsystem before tearing down previous mode */
     status = gth_replay_init(trace_path);
     if (status != GTH_OK)
     {
         return status;
+    }
+
+    /* Clean up any active trace or fuzz subsystem for exclusive mode transition */
+    if (state->trace != NULL)
+    {
+        gth_trace_cleanup();
+    }
+    if (state->fuzz != NULL)
+    {
+        gth_fuzz_cleanup();
     }
 
     /* Switch to replay mode */

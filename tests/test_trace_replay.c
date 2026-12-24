@@ -626,3 +626,34 @@ void test_replay_end_to_end_and_divergence(void **state)
 
     (void)remove(TEST_TRACE_FILE);
 }
+
+void test_trace_and_replay_clean_up_fuzz_mode(void **state)
+{
+    (void)state;
+
+    gth_runtime_config_t cfg = gth_test_make_rr_config(301U);
+    cfg.enable_schedule_fuzzing = 1;
+    gth_fuzz_stats_t fstats;
+
+    (void)remove(TEST_TRACE_FILE);
+
+    assert_int_equal(gth_runtime_init(&cfg), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_OK);
+
+    /* Starting trace while fuzzing must tear down the fuzzer. */
+    assert_int_equal(gth_trace_start(TEST_TRACE_FILE), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_ESTATE);
+    assert_int_equal(gth_trace_stop(), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_ESTATE);
+
+    /* Fuzz -> replay -> fuzz must remain clean and mutually exclusive. */
+    assert_int_equal(gth_scheduler_set_mode(GTH_MODE_FUZZ), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_OK);
+    assert_int_equal(gth_replay_from(TEST_TRACE_FILE), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_ESTATE);
+    assert_int_equal(gth_scheduler_set_mode(GTH_MODE_FUZZ), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_OK);
+
+    assert_int_equal(gth_runtime_shutdown(), GTH_OK);
+    (void)remove(TEST_TRACE_FILE);
+}

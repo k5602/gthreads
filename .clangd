@@ -1,6 +1,16 @@
 CompileFlags:
-  Add: [
-    "-Iinclude",
-    "-Isrc/internal",
-    "-Wall"
-  ]
+  Add:
+    - -std=c17
+    - -D_GNU_SOURCE
+    - -Iinclude
+    - -Isrc/internal
+    - -Isrc/sync
+    - -Isrc/context
+    - -Isrc/trace
+    - -Wall
+    - -Wextra
+---
+If:
+  PathMatch: .*\.h$
+CompileFlags:
+  Add: [-xc-header]

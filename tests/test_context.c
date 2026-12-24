@@ -97,13 +97,15 @@ void test_join_on_unstarted_thread_fails_cleanly(void **state)
     assert_runtime_shutdown_ok();
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
+#if defined(__clang__) || defined(__GNUC__)
+#define GTH_TEST_NO_ASAN_NOINLINE __attribute__((noinline, no_sanitize("address")))
+#else
+#define GTH_TEST_NO_ASAN_NOINLINE
 #endif
-static void *
-stack_overflow_fn(void *arg)
+
+static GTH_TEST_NO_ASAN_NOINLINE void *stack_overflow_fn(void *arg)
 {
-    /* 20 KiB stack buffer on a 16 KiB stack; volatile pointer prevents SROA in Release builds. */
+    /* 20 KiB on a 16 KiB stack; no_sanitize("address") keeps buf off ASan's fake stack. */
     uint8_t buf[20480];
     volatile uint8_t *volatile p = buf;
     uint8_t acc = (uint8_t)(uintptr_t)arg;

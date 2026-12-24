@@ -58,17 +58,17 @@ flowchart TD
 
 ## Technical Highlights
 
-- **Zero Dependencies & Assembly Context Switch**: Hand-written x86-64 assembly (`src/context/ctx_x86_64.S`) preserving System V AMD64 ABI callee-saved registers. Embedded `_Alignas(64)` FPU state buffer (XSAVE with FXSAVE fallback) in `gth_ctx_t` eliminates dynamic heap allocations and FPU state leaks. Thread stacks allocated via `mmap` with `mprotect` guard pages.
-- **Deterministic Replay & Fuzzing**: Binary event recorder (`GTR2` format) and replay engine to reproduce concurrency bugs. Integrated xorshift128+ PRNG for schedule fuzzing with SplitMix64 seed determinism.
-- **Fair Schedulers & Sync Primitives**: Circular Round-Robin (starvation-free) and Priority schedulers. Lost-wakeup immune mutexes, counting semaphores, and condition variables with bounded wait queues.
-- **Empirical Performance**: Verified 100% clean under AddressSanitizer and UndefinedBehaviorSanitizer.
+- **Zero Dependencies & Assembly Context Switch**: Hand-written x86-64 assembly (`src/context/ctx_x86_64.S`) preserving System V AMD64 ABI callee-saved GP registers plus MXCSR and x87 FCW in a 72-byte `gth_ctx_t` (valid for cooperative switching; signal-based preemption would require full XSAVE/FXSAVE). Includes ASan fiber-switch hooks in Debug builds and `mmap` stacks with `mprotect` guard pages.
+- **Deterministic Replay & Fuzzing**: Binary event recorder (`GTR2` format) and replay engine with divergence detection. Schedule fuzzing uses Vigna xorshift128+ seeded with SplitMix64, enabled via `gth_runtime_config_t.enable_schedule_fuzzing`.
+- **Fair Schedulers & Sync Primitives**: Circular Round-Robin and Priority schedulers (with round-robin tie-breaking for equal priorities). Mutexes, counting semaphores, condition variables, and green-thread `join` share O(1) intrusive doubly-linked wait queues with O(1) unlink on `gth_thread_cancel()`.
+- **Empirical Performance**: Verified clean under AddressSanitizer and UndefinedBehaviorSanitizer (GCC 14 Release benchmarks on Linux x86_64).
 
-| Operation | Latency / Throughput |
-|---|---|
-| **Context switch (yield)** | ~330 ns |
-| **Thread create + join** | ~6.0 µs |
-| **Mutex lock + unlock** | ~160 ns |
-| **Semaphore wait + post** | ~210 ns (~4,600,000 ops/sec) |
+| Operation | Latency / Throughput | Notes |
+|---|---|---|
+| **Context switch (yield)** | ~33 ns | 100 threads, 100k yields |
+| **Thread create + join** | ~8.4 µs | includes `mmap`/`mprotect`/`munmap` |
+| **Mutex lock + unlock** | ~12 ns | uncontended fast path |
+| **Semaphore wait + post** | ~31 ns (~32M ops/sec) | 5 producers, 1 consumer |
 
 ---
 

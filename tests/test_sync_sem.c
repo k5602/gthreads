@@ -235,3 +235,76 @@ void test_sem_rejects_null(void **state)
     assert_int_equal(gth_sem_post(NULL), GTH_EINVAL);
     assert_int_equal(gth_sem_destroy(NULL), GTH_EINVAL);
 }
+
+static void *cancelable_sem_waiter_fn(void *arg)
+{
+    gth_sem_t *s = (gth_sem_t *)arg;
+    gth_sem_wait(s);
+    return (void *)0x1;
+}
+
+void test_sem_cancel_blocked_waiter_preserves_token(void **state)
+{
+    (void)state;
+
+    gth_runtime_config_t cfg = gth_test_make_rr_config(12);
+    gth_sem_t s;
+    gth_tid_t waiter = 0U;
+    void *retval = (void *)0x1;
+
+    assert_int_equal(gth_runtime_init(&cfg), GTH_OK);
+    assert_int_equal(gth_sem_init(&s, 0U), GTH_OK);
+
+    assert_int_equal(gth_thread_create(&waiter, NULL, cancelable_sem_waiter_fn, &s), GTH_OK);
+    assert_int_equal(gth_thread_yield(), GTH_OK);
+
+    assert_int_equal(gth_thread_cancel(waiter), GTH_OK);
+    assert_int_equal(gth_thread_join(waiter, &retval), GTH_OK);
+    assert_null(retval);
+
+    /* Post must increment count (not wake the canceled waiter), so main can wait without blocking.
+     */
+    assert_int_equal(gth_sem_post(&s), GTH_OK);
+    assert_int_equal(gth_sem_wait(&s), GTH_OK);
+    assert_int_equal(gth_sem_destroy(&s), GTH_OK);
+    assert_int_equal(gth_runtime_shutdown(), GTH_OK);
+}
+
+void test_sem_cancel_woken_waiter_preserves_token_and_wakes_next(void **state)
+{
+    (void)state;
+
+    gth_runtime_config_t cfg = gth_test_make_rr_config(13);
+    gth_sem_t s;
+    gth_tid_t w1 = 0U;
+    gth_tid_t w2 = 0U;
+    void *r1 = (void *)0x1;
+    void *r2 = NULL;
+
+    assert_int_equal(gth_runtime_init(&cfg), GTH_OK);
+    assert_int_equal(gth_sem_init(&s, 0U), GTH_OK);
+
+    /* Case 1: two waiters; post wakes w1, cancel w1 before it runs -> token forwards to w2. */
+    assert_int_equal(gth_thread_create(&w1, NULL, cancelable_sem_waiter_fn, &s), GTH_OK);
+    assert_int_equal(gth_thread_create(&w2, NULL, cancelable_sem_waiter_fn, &s), GTH_OK);
+    assert_int_equal(gth_thread_yield(), GTH_OK);
+    assert_int_equal(gth_thread_yield(), GTH_OK);
+
+    assert_int_equal(gth_sem_post(&s), GTH_OK);
+    assert_int_equal(gth_thread_cancel(w1), GTH_OK);
+    assert_int_equal(gth_thread_join(w1, &r1), GTH_OK);
+    assert_int_equal(gth_thread_join(w2, &r2), GTH_OK);
+    assert_null(r1);
+    assert_ptr_equal(r2, (void *)0x1);
+
+    /* Case 2: single waiter; post wakes w1, cancel w1 before it runs -> token returns to count. */
+    assert_int_equal(gth_thread_create(&w1, NULL, cancelable_sem_waiter_fn, &s), GTH_OK);
+    assert_int_equal(gth_thread_yield(), GTH_OK);
+    assert_int_equal(gth_sem_post(&s), GTH_OK);
+    assert_int_equal(gth_thread_cancel(w1), GTH_OK);
+    assert_int_equal(gth_thread_join(w1, NULL), GTH_OK);
+
+    assert_int_equal(gth_sem_wait(&s), GTH_OK);
+    assert_int_equal(gth_sem_destroy(&s), GTH_OK);
+    assert_int_equal(gth_runtime_shutdown(), GTH_OK);
+}

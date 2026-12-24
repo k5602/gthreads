@@ -4,53 +4,119 @@
 #include "gthreads/gthreads.h"
 #include "runtime_state.h"
 
-static void gth_runtime_account_state_change(gth_runtime_state_t *state, gth_thread_state_t from,
-                                             gth_thread_state_t to)
+void gth_wq_enqueue(gth_wait_queue_t *wq, size_t slot_index)
 {
-    if (state == NULL || from == to)
+    gth_runtime_state_t *state = gth_runtime_state();
+
+    if (wq == NULL || slot_index >= GTH_MAX_THREADS)
     {
         return;
     }
 
-    if (from == GTH_THREAD_READY && state->runnable_threads > 0U)
+    gth_thread_record_t *thread = &state->threads[slot_index];
+    uint8_t slot = (uint8_t)slot_index;
+
+    thread->wait_prev = wq->tail;
+    thread->wait_next = GTH_WQ_NONE;
+    thread->wait_queue = wq;
+
+    if (wq->tail != GTH_WQ_NONE)
     {
-        state->runnable_threads -= 1U;
+        state->threads[wq->tail].wait_next = slot;
     }
-    else if (from == GTH_THREAD_BLOCKED && state->blocked_threads > 0U)
+    else
     {
-        state->blocked_threads -= 1U;
+        wq->head = slot;
     }
 
-    if (to == GTH_THREAD_READY)
-    {
-        state->runnable_threads += 1U;
-    }
-    else if (to == GTH_THREAD_BLOCKED)
-    {
-        state->blocked_threads += 1U;
-    }
+    wq->tail = slot;
+    wq->count += 1U;
 }
 
-static void gth_runtime_set_thread_state(gth_runtime_state_t *state, gth_thread_record_t *thread,
-                                         gth_thread_state_t new_state)
+uint8_t gth_wq_dequeue(gth_wait_queue_t *wq)
 {
-    if (state == NULL || thread == NULL || thread->state == new_state)
+    gth_runtime_state_t *state = gth_runtime_state();
+
+    if (wq == NULL || wq->head == GTH_WQ_NONE)
     {
-        return;
+        return GTH_WQ_NONE;
     }
 
-    gth_runtime_account_state_change(state, thread->state, new_state);
-    thread->state = new_state;
-}
+    uint8_t slot = wq->head;
+    gth_thread_record_t *thread = &state->threads[slot];
 
-static gth_thread_record_t *gth_thread_acquire_slot(gth_runtime_state_t *state)
-{
-    gth_thread_record_t *slot = gth_runtime_alloc_thread_slot(state);
-    if (slot != NULL)
+    wq->head = thread->wait_next;
+    if (wq->head != GTH_WQ_NONE)
     {
-        slot->slot_index = (size_t)(slot - state->threads);
+        state->threads[wq->head].wait_prev = GTH_WQ_NONE;
     }
+    else
+    {
+        wq->tail = GTH_WQ_NONE;
+    }
+
+    wq->count -= 1U;
+    thread->wait_prev = GTH_WQ_NONE;
+    thread->wait_next = GTH_WQ_NONE;
+    thread->wait_queue = NULL;
     return slot;
+}
+
+int gth_wq_remove(gth_wait_queue_t *wq, size_t slot_index)
+{
+    gth_runtime_state_t *state = gth_runtime_state();
+
+    if (wq == NULL || slot_index >= GTH_MAX_THREADS)
+    {
+        return 0;
+    }
+
+    gth_thread_record_t *thread = &state->threads[slot_index];
+    if (thread->wait_queue != wq)
+    {
+        return 0;
+    }
+
+    if (thread->wait_prev != GTH_WQ_NONE)
+    {
+        state->threads[thread->wait_prev].wait_next = thread->wait_next;
+    }
+    else
+    {
+        wq->head = thread->wait_next;
+    }
+
+    if (thread->wait_next != GTH_WQ_NONE)
+    {
+        state->threads[thread->wait_next].wait_prev = thread->wait_prev;
+    }
+    else
+    {
+        wq->tail = thread->wait_prev;
+    }
+
+    wq->count -= 1U;
+    thread->wait_prev = GTH_WQ_NONE;
+    thread->wait_next = GTH_WQ_NONE;
+    thread->wait_queue = NULL;
+    return 1;
+}
+
+void gth_thread_wake_joiners(gth_runtime_state_t *state, gth_thread_record_t *thread)
+{
+    if (state == NULL || thread == NULL)
+    {
+        return;
+    }
+
+    while (!gth_wq_is_empty(&thread->join_wq))
+    {
+        uint8_t joiner_slot = gth_wq_dequeue(&thread->join_wq);
+        if (joiner_slot != GTH_WQ_NONE)
+        {
+            gth_thread_unblock_slot((size_t)joiner_slot);
+        }
+    }
 }
 
 static void gth_thread_release_slot(gth_runtime_state_t *state, gth_thread_record_t *thread)
@@ -60,16 +126,6 @@ static void gth_thread_release_slot(gth_runtime_state_t *state, gth_thread_recor
         return;
     }
 
-    if (thread->state == GTH_THREAD_READY && state->runnable_threads > 0U)
-    {
-        state->runnable_threads -= 1U;
-    }
-    else if (thread->state == GTH_THREAD_BLOCKED && state->blocked_threads > 0U)
-    {
-        state->blocked_threads -= 1U;
-    }
-
-    gth_context_destroy(&thread->ctx);
     gth_stack_free(&thread->stack);
     memset(thread, 0, sizeof(*thread));
     thread->state = GTH_THREAD_EMPTY;
@@ -89,7 +145,7 @@ gth_status_t gth_thread_create(gth_tid_t *out_tid, const gth_thread_attr_t *attr
         return GTH_EINVAL;
     }
 
-    gth_thread_record_t *slot = gth_thread_acquire_slot(state);
+    gth_thread_record_t *slot = gth_runtime_alloc_thread_slot(state);
     if (slot == NULL)
     {
         return GTH_ENOMEM;
@@ -103,6 +159,10 @@ gth_status_t gth_thread_create(gth_tid_t *out_tid, const gth_thread_attr_t *attr
     slot->retval = NULL;
     slot->state = GTH_THREAD_READY;
     slot->priority = (attr != NULL) ? attr->priority : 0U;
+    slot->wait_prev = GTH_WQ_NONE;
+    slot->wait_next = GTH_WQ_NONE;
+    slot->wait_queue = NULL;
+    gth_wq_init(&slot->join_wq);
 
     gth_status_t status = gth_stack_allocate(state->config.stack_size_bytes, &slot->stack);
     if (status != GTH_OK)
@@ -121,11 +181,8 @@ gth_status_t gth_thread_create(gth_tid_t *out_tid, const gth_thread_attr_t *attr
         return status;
     }
 
-    state->runnable_threads += 1U;
     *out_tid = slot->tid;
-
     gth_trace_thread_create(slot->tid);
-
     return GTH_OK;
 }
 
@@ -142,18 +199,23 @@ gth_status_t gth_thread_yield(void)
         return gth_scheduler_run_next();
     }
 
-    gth_thread_record_t *current = gth_runtime_find_thread(state, state->current_tid);
-    if (current == NULL)
+    if (state->current_slot >= GTH_MAX_THREADS)
     {
         return GTH_ESTATE;
+    }
+
+    gth_thread_record_t *current = &state->threads[state->current_slot];
+    if (current->state == GTH_THREAD_CANCELED)
+    {
+        state->current_tid = 0U;
+        state->current_slot = GTH_MAX_THREADS;
+        gth_context_switch_to_scheduler(state, NULL);
     }
 
     gth_trace_thread_yield(state->current_tid);
 
     current->state = GTH_THREAD_READY;
-    state->runnable_threads += 1U;
-
-    gth_ctx_swap(&current->ctx, &state->scheduler_ctx);
+    gth_context_switch_to_scheduler(state, &current->ctx);
     return GTH_OK;
 }
 
@@ -182,10 +244,23 @@ gth_status_t gth_thread_join(gth_tid_t tid, void **retval)
 
     if (!gth_thread_is_terminal(thread->state))
     {
-        gth_status_t status = gth_scheduler_run_until(tid);
-        if (status != GTH_OK)
+        if (state->current_tid == 0U)
         {
-            return status;
+            gth_status_t status = gth_scheduler_run_until(tid);
+            if (status != GTH_OK)
+            {
+                return status;
+            }
+        }
+        else
+        {
+            size_t my_slot = state->current_slot;
+            if (my_slot >= GTH_MAX_THREADS)
+            {
+                return GTH_ESTATE;
+            }
+            gth_wq_enqueue(&thread->join_wq, my_slot);
+            gth_thread_block_reason(GTH_BLOCK_REASON_JOIN);
         }
 
         thread = gth_runtime_find_thread(state, tid);
@@ -229,50 +304,68 @@ gth_status_t gth_thread_cancel(gth_tid_t tid)
 
     gth_trace_thread_cancel(tid);
 
-    if (thread->state == GTH_THREAD_BLOCKED)
+    if (thread->wait_queue != NULL)
     {
-        gth_thread_unblock_slot(thread->slot_index);
+        gth_wq_remove(thread->wait_queue, thread->slot_index);
     }
 
-    gth_runtime_set_thread_state(state, thread, GTH_THREAD_CANCELED);
+    gth_handoff_kind_t handoff_kind = thread->handoff_kind;
+    void *handoff_sync = thread->handoff_sync;
+    thread->handoff_kind = GTH_HANDOFF_NONE;
+    thread->handoff_sync = NULL;
+
+    thread->state = GTH_THREAD_CANCELED;
     thread->retval = NULL;
+
+    if (handoff_kind == GTH_HANDOFF_MUTEX && handoff_sync != NULL)
+    {
+        gth_mutex_cancel_handoff((gth_mutex_t *)handoff_sync, tid);
+    }
+    else if (handoff_kind == GTH_HANDOFF_SEM && handoff_sync != NULL)
+    {
+        gth_sem_cancel_handoff((gth_sem_t *)handoff_sync);
+    }
+
+    gth_thread_wake_joiners(state, thread);
+
+    /* Self-cancel exits immediately rather than returning to canceled code. */
+    if (tid == state->current_tid)
+    {
+        state->current_tid = 0U;
+        state->current_slot = GTH_MAX_THREADS;
+        gth_context_switch_to_scheduler(state, NULL);
+    }
+
+    return GTH_OK;
+}
+
+gth_status_t gth_thread_block_reason(gth_block_reason_t reason)
+{
+    gth_runtime_state_t *state = gth_runtime_state();
+
+    if (state == NULL || !state->initialized || state->current_tid == 0U ||
+        state->current_slot >= GTH_MAX_THREADS)
+    {
+        return GTH_ESTATE;
+    }
+
+    gth_thread_record_t *current = &state->threads[state->current_slot];
+
+    gth_trace_thread_block(state->current_tid, reason);
+
+    current->state = GTH_THREAD_BLOCKED;
+    gth_context_switch_to_scheduler(state, &current->ctx);
     return GTH_OK;
 }
 
 gth_status_t gth_thread_block(void)
 {
-    gth_runtime_state_t *state = gth_runtime_state();
-    gth_thread_record_t *current = NULL;
-
-    if (state == NULL || !state->initialized)
-    {
-        return GTH_ESTATE;
-    }
-
-    if (state->current_tid == 0U)
-    {
-        return GTH_ESTATE;
-    }
-
-    current = gth_runtime_find_thread(state, state->current_tid);
-    if (current == NULL)
-    {
-        return GTH_ESTATE;
-    }
-
-    gth_trace_thread_block(state->current_tid, GTH_BLOCK_REASON_NONE);
-
-    current->state = GTH_THREAD_BLOCKED;
-    state->blocked_threads += 1U;
-
-    gth_ctx_swap(&current->ctx, &state->scheduler_ctx);
-    return GTH_OK;
+    return gth_thread_block_reason(GTH_BLOCK_REASON_NONE);
 }
 
 gth_status_t gth_thread_unblock_slot(size_t slot_index)
 {
     gth_runtime_state_t *state = gth_runtime_state();
-    gth_thread_record_t *thread = NULL;
 
     if (state == NULL || !state->initialized)
     {
@@ -284,21 +377,14 @@ gth_status_t gth_thread_unblock_slot(size_t slot_index)
         return GTH_EINVAL;
     }
 
-    thread = &state->threads[slot_index];
+    gth_thread_record_t *thread = &state->threads[slot_index];
     if (thread->state != GTH_THREAD_BLOCKED)
     {
         return GTH_ESTATE;
     }
 
     thread->state = GTH_THREAD_READY;
-    if (state->blocked_threads > 0U)
-    {
-        state->blocked_threads -= 1U;
-    }
-    state->runnable_threads += 1U;
-
     gth_trace_thread_unblock(thread->tid);
-
     return GTH_OK;
 }
 
@@ -315,18 +401,11 @@ gth_tid_t gth_thread_self(void)
 size_t gth_thread_current_slot_index(void)
 {
     gth_runtime_state_t *state = gth_runtime_state();
-    gth_thread_record_t *thread = NULL;
 
-    if (state == NULL || state->current_tid == 0U)
+    if (state == NULL || !state->initialized || state->current_tid == 0U)
     {
         return GTH_MAX_THREADS;
     }
 
-    thread = gth_runtime_find_thread(state, state->current_tid);
-    if (thread == NULL)
-    {
-        return GTH_MAX_THREADS;
-    }
-
-    return thread->slot_index;
+    return state->current_slot;
 }

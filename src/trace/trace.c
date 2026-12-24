@@ -111,7 +111,10 @@ void gth_trace_cleanup(void)
 
     free(state->trace);
     state->trace = NULL;
-    state->trace_enabled = 0;
+    if (state->mode == GTH_MODE_RECORD)
+    {
+        state->mode = GTH_MODE_NORMAL;
+    }
 }
 
 /*
@@ -206,9 +209,19 @@ gth_status_t gth_trace_start(const char *trace_path)
         return GTH_ENOMEM;
     }
 
+    /* Clean up any previously active replay or fuzz subsystem for exclusive mode transition */
+    if (state->replay != NULL)
+    {
+        gth_replay_cleanup();
+    }
+    if (state->fuzz != NULL)
+    {
+        gth_fuzz_cleanup();
+    }
+
     state->trace->start_time = gth_trace_timestamp();
     state->trace->active = 1;
-    state->trace_enabled = 1;
+    state->mode = GTH_MODE_RECORD;
 
     /* Record runtime init event */
     gth_trace_record(GTH_EVT_RUNTIME_INIT, 0, 0, 0);
@@ -246,7 +259,6 @@ gth_status_t gth_trace_stop(void)
     }
 
     state->trace->active = 0;
-    state->trace_enabled = 0;
 
     /* Clean up trace resources */
     gth_trace_cleanup();
@@ -323,6 +335,7 @@ void gth_trace_record(uint8_t type, gth_tid_t tid, uint64_t data1, uint64_t data
     record.timestamp = gth_trace_timestamp();
     record.type = type;
     record.tid = (uint32_t)tid;
+    record.slot_index = (uint32_t)state->current_slot;
     record.checksum = 0;
 
     /* Pack data into raw field based on event type */
@@ -517,16 +530,25 @@ gth_status_t gth_replay_from(const char *trace_path)
         return GTH_EINVAL;
     }
 
-    /* Initialize replay subsystem */
+    /* Initialize replay subsystem before tearing down previous mode */
     status = gth_replay_init(trace_path);
     if (status != GTH_OK)
     {
         return status;
     }
 
+    /* Clean up any active trace or fuzz subsystem for exclusive mode transition */
+    if (state->trace != NULL)
+    {
+        gth_trace_cleanup();
+    }
+    if (state->fuzz != NULL)
+    {
+        gth_fuzz_cleanup();
+    }
+
     /* Switch to replay mode */
     state->mode = GTH_MODE_REPLAY;
-    state->trace_enabled = 0; /* Don't record during replay */
 
     return GTH_OK;
 }

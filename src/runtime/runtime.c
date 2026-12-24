@@ -59,7 +59,8 @@ static int gth_config_is_valid(const gth_runtime_config_t *config)
         return 0;
     }
 
-    if (config->stack_size_bytes < 16U * 1024U)
+    if (config->stack_size_bytes < GTH_MIN_STACK_SIZE ||
+        config->stack_size_bytes > GTH_MAX_STACK_SIZE)
     {
         return 0;
     }
@@ -115,17 +116,6 @@ void gth_runtime_snapshot_stats(gth_runtime_stats_snapshot_t *snapshot)
     }
 }
 
-gth_status_t gth_runtime_begin_shutdown(void)
-{
-    if (!g_state.initialized)
-    {
-        return GTH_ESTATE;
-    }
-
-    g_state.shutting_down = 1;
-    return GTH_OK;
-}
-
 gth_status_t gth_runtime_init(const gth_runtime_config_t *config)
 {
     if (config == NULL || !gth_config_is_valid(config))
@@ -138,26 +128,24 @@ gth_status_t gth_runtime_init(const gth_runtime_config_t *config)
         return GTH_ESTATE;
     }
 
-    gth_status_t fp_status = gth_fp_detect();
-    if (fp_status != GTH_OK)
+    memset(&g_state, 0, sizeof(g_state));
+    g_state.initialized = 1;
+    g_state.config = *config;
+    g_state.next_tid = 1U;
+    g_state.current_tid = 0U;
+    g_state.current_slot = GTH_MAX_THREADS;
+    g_state.last_rr_slot = GTH_MAX_THREADS - 1U;
+
+    if (config->enable_schedule_fuzzing)
     {
-        return fp_status;
+        gth_status_t status = gth_scheduler_set_mode(GTH_MODE_FUZZ);
+        if (status != GTH_OK)
+        {
+            memset(&g_state, 0, sizeof(g_state));
+            return status;
+        }
     }
 
-    memset(&g_state, 0, sizeof(g_state));
-    g_state.scheduler_ctx.fp_state_area = g_state.scheduler_ctx.fp_state_buf;
-    g_state.initialized = 1;
-    g_state.shutting_down = 0;
-    g_state.config = *config;
-    g_state.next_tid = 1;
-    g_state.current_tid = 0;
-    g_state.context_switches = 0U;
-    g_state.runnable_threads = 0U;
-    g_state.blocked_threads = 0U;
-    g_state.finished_threads = 0U;
-    g_state.trace_enabled = 0;
-
-    g_state.last_rr_slot = GTH_MAX_THREADS - 1U;
     return GTH_OK;
 }
 
@@ -168,19 +156,16 @@ gth_status_t gth_runtime_shutdown(void)
         return GTH_ESTATE;
     }
 
-    /* Clean up trace subsystem if active */
     if (g_state.trace != NULL)
     {
         gth_trace_cleanup();
     }
 
-    /* Clean up replay subsystem if active */
     if (g_state.replay != NULL)
     {
         gth_replay_cleanup();
     }
 
-    /* Clean up fuzz subsystem if active */
     if (g_state.fuzz != NULL)
     {
         gth_fuzz_cleanup();
@@ -188,7 +173,6 @@ gth_status_t gth_runtime_shutdown(void)
 
     for (size_t i = 0; i < GTH_MAX_THREADS; ++i)
     {
-        gth_context_destroy(&g_state.threads[i].ctx);
         gth_stack_free(&g_state.threads[i].stack);
     }
 

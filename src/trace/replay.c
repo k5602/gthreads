@@ -145,6 +145,12 @@ static size_t gth_replay_count_records(const uint8_t *data, size_t data_size)
         return 0;
     }
 
+    /* Reject trailing partial record bytes */
+    if (((data_size - sizeof(gth_trace_header_t)) % GTH_TRACE_RECORD_SIZE) != 0U)
+    {
+        return 0;
+    }
+
     /* Calculate expected record count */
     record_count = (data_size - sizeof(gth_trace_header_t)) / GTH_TRACE_RECORD_SIZE;
 
@@ -468,38 +474,4 @@ gth_thread_record_t *gth_replay_next_thread(gth_runtime_state_t *state)
     gth_replay_next_event(NULL, NULL, NULL);
 
     return thread;
-}
-
-/*
- * Validate that a synchronization event matches the trace
- *
- * Call this from sync primitives to verify execution matches trace.
- * Returns 1 if event matches, 0 if diverged.
- */
-int gth_replay_validate_event(uint8_t expected_type, gth_tid_t tid)
-{
-    gth_runtime_state_t *state = gth_runtime_state();
-    uint8_t actual_type = GTH_EVT_NONE;
-    gth_tid_t actual_tid = 0;
-
-    if (state == NULL || state->replay == NULL)
-    {
-        return 1; /* Not replaying, so no validation needed */
-    }
-
-    if (!gth_replay_peek_event(&actual_type, &actual_tid, NULL))
-    {
-        gth_replay_mark_diverged();
-        return 0; /* Trace ended unexpectedly */
-    }
-
-    if (actual_type != expected_type || actual_tid != tid)
-    {
-        gth_replay_mark_diverged();
-        return 0; /* Event mismatch */
-    }
-
-    /* Consume the validated event */
-    gth_replay_next_event(NULL, NULL, NULL);
-    return 1;
 }

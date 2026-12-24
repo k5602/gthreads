@@ -1,18 +1,14 @@
 /*
- * x86_64 context switch for gthreads: gth_ctx_swap (save/restore),
- * gth_ctx_make (first-time init). FPU state: XSAVE if CPU+OS allow,
- * else FXSAVE; chosen once via gth_fp_xsave_kind / gth_fp_rfbm (context.c).
+ * x86_64 cooperative context switch for gthreads.
+ * Preserves System V AMD64 ABI callee-saved GP registers plus MXCSR and x87 FCW.
  * endbr64 keeps indirect jumps IBT-safe; NOP elsewhere.
  */
 
     .text
 
-    .extern gth_fp_xsave_kind
-    .extern gth_fp_rfbm
-
 /* ------------------------------------------------------------------ */
 /* gth_ctx_swap(gth_ctx_t *from, gth_ctx_t *to)                       */
-/*   from = %rdi, to = %rsi                                           */
+/*   from = %rdi (may be NULL on thread exit), to = %rsi              */
 /* ------------------------------------------------------------------ */
     .globl  gth_ctx_swap
     .type   gth_ctx_swap, @function
@@ -25,6 +21,9 @@ gth_ctx_swap:
     .cfi_undefined %r13
     .cfi_undefined %r14
     .cfi_undefined %r15
+
+    testq   %rdi, %rdi
+    jz      .Lrestore
 
     /* Save callee-saved GP registers into from->regs */
     movq    %rbx,    (%rdi)     /* regs[0] = RBX */
@@ -39,44 +38,23 @@ gth_ctx_swap:
     leaq    1f(%rip), %rax
     movq    %rax,  56(%rdi)     /* regs[7] = RIP */
 
-    /* Save FPU state if fp_state_area is non-NULL */
-    movq   64(%rdi), %r11       /* r11 = from->fp_state_area (volatile) */
-    testq  %r11, %r11
-    jz     .Lskip_fpsave
-    movl   gth_fp_xsave_kind(%rip), %ecx
-    testl  %ecx, %ecx
-    jz     .Lswap_fpsave
-    movl   gth_fp_rfbm(%rip), %eax
-    movl   gth_fp_rfbm + 4(%rip), %edx
-    xsave64 (%r11)
-    jmp    .Lskip_fpsave
-.Lswap_fpsave:
-    fxsave (%r11)
-.Lskip_fpsave:
+    /* Save callee-saved FP control state */
+    stmxcsr 64(%rdi)
+    fnstcw  68(%rdi)
 
-    /* Restore FPU state if fp_state_area is non-NULL */
-    movq   64(%rsi), %r11       /* r11 = to->fp_state_area (volatile) */
-    testq  %r11, %r11
-    jz     .Lskip_fxrstor
-    movl   gth_fp_xsave_kind(%rip), %ecx
-    testl  %ecx, %ecx
-    jz     .Lswap_fxrstor
-    movl   gth_fp_rfbm(%rip), %eax
-    movl   gth_fp_rfbm + 4(%rip), %edx
-    xrstor64 (%r11)
-    jmp    .Lskip_fxrstor
-.Lswap_fxrstor:
-    fxrstor (%r11)
-.Lskip_fxrstor:
+.Lrestore:
+    /* Restore callee-saved FP control state */
+    ldmxcsr 64(%rsi)
+    fldcw   68(%rsi)
 
     /* Restore callee-saved GP registers from to->regs */
-    movq     (%rsi), %rbx      /* RBX */
-    movq    8(%rsi), %rbp      /* RBP */
-    movq   16(%rsi), %r12      /* R12 */
-    movq   24(%rsi), %r13      /* R13 */
-    movq   32(%rsi), %r14      /* R14 */
-    movq   40(%rsi), %r15      /* R15 */
-    movq   48(%rsi), %rsp      /* RSP */
+    movq     (%rsi), %rbx       /* RBX */
+    movq    8(%rsi), %rbp       /* RBP */
+    movq   16(%rsi), %r12       /* R12 */
+    movq   24(%rsi), %r13       /* R13 */
+    movq   32(%rsi), %r14       /* R14 */
+    movq   40(%rsi), %r15       /* R15 */
+    movq   48(%rsi), %rsp       /* RSP */
 
     /* Jump to restored RIP */
     jmpq   *56(%rsi)
@@ -124,32 +102,16 @@ gth_ctx_make:
     leaq    gth_ctx_trampoline(%rip), %rax
     movq    %rax, 56(%rdi)      /* regs[7] = RIP = trampoline */
 
-    /* Seed FP state with creator's value: all-zero state has invalid FCW and faults on restore. */
-    movq    64(%rdi), %r11      /* r11 = fp_state_area pointer (volatile) */
-    testq   %r11, %r11
-    jz      .Lmake_done
-    movl    gth_fp_xsave_kind(%rip), %ecx
-    testl   %ecx, %ecx
-    jz      .Lmake_fpsave
-    movl    gth_fp_rfbm(%rip), %eax
-    movl    gth_fp_rfbm + 4(%rip), %edx
-    xsave64 (%r11)
-    jmp     .Lmake_done
-.Lmake_fpsave:
-    fxsave  (%r11)
-.Lmake_done:
+    /* Seed MXCSR and x87 FCW from creator so restore always has valid control words */
+    stmxcsr 64(%rdi)
+    fnstcw  68(%rdi)
     ret
 
     .cfi_endproc
     .size   gth_ctx_make, . - gth_ctx_make
 
 /* ------------------------------------------------------------------ */
-/* gth_ctx_trampoline - first-entry trampoline for new contexts        */
-/*                                                                    */
-/* Entered via jmpq from gth_ctx_swap on first context switch.        */
-/* RSP was set by gth_ctx_make to stack_top - 16.                     */
-/* [RSP+0] = entry function pointer                                   */
-/* [RSP+8] = slot_index (64-bit size_t)                               */
+/* gth_ctx_trampoline - first-entry trampoline for new contexts       */
 /* ------------------------------------------------------------------ */
     .globl  gth_ctx_trampoline
     .type   gth_ctx_trampoline, @function

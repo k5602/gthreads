@@ -4,7 +4,7 @@ A deterministic user-space threading runtime in C17 for Linux x86_64.
 
 ## Overview
 
-gthreads implements cooperative green threads entirely in user space. The runtime manages its own stacks, context switching, scheduling, synchronization primitives, and a trace/replay subsystem for deterministic reproduction of concurrency bugs.
+gthreads implements cooperative green threads in user space. The runtime manages its own stacks, context switching, scheduling, synchronization primitives, and a trace/replay/fuzz subsystem for reproducing concurrency interleavings.
 
 ## Module Map
 
@@ -13,13 +13,14 @@ gthreads/
   include/gthreads/         Public API (gthreads.h)
   src/
     runtime/                Runtime lifecycle, global state
-    context/                Context save/restore (x86_64 ASM + C wrappers)
-    sched/                  Scheduler: RR and priority-based
-    thread/                 Thread creation, join, cancel, yield
+    context/                Context save/restore (x86_64 ASM + C/ASan wrappers)
+    sched/                  Scheduler: RR and priority with RR tie-breaking
+    thread/                 Thread lifecycle, intrusive wait queues, join, cancel
     sync/                   Mutex, semaphore, condition variable
     trace/                  Trace recording, binary format, replay, fuzz
     internal/               Internal headers (runtime_state.h)
   examples/                 Example programs
+  benchmarks/               Microbenchmarks
   tests/                    CMocka unit tests
   docs/                     Documentation
 ```
@@ -28,12 +29,12 @@ gthreads/
 
 ```
 +------------------------------------------------------------------+
-|                     Application / Examples                        |
+|                     Application / Examples                       |
 +------------------------------------------------------------------+
-|                       Public API (gthreads.h)                     |
+|                       Public API (gthreads.h)                    |
 +------------------------------------------------------------------+
 |    Thread Mgmt   |  Scheduler  |   Sync Primitives  |   Trace    |
-|   (thread.c)     | (scheduler) | (mutex/sem/cond.c)  |  (trace/)  |
+|   (thread.c)     | (scheduler) | (mutex/sem/cond.c) |  (trace/)  |
 +------------------------------------------------------------------+
 |              Context Switching  (context.c + ctx_x86_64.S)       |
 +------------------------------------------------------------------+
@@ -45,76 +46,84 @@ gthreads/
 +------------------------------------------------------------------+
 ```
 
-Each layer depends only on the layers below it. The public API layer is the only external interface; all internal functions use the `gth_` prefix but are not exported in the public header.
+Each layer depends only on the layers below it. The public API header is the only external interface; internal functions use the `gth_` prefix and live in `src/internal/runtime_state.h`.
 
 ## Core Data Structures
 
 ### gth_runtime_state_t
 
-The single global runtime state (file-scope static in `runtime.c`). Holds all mutable state for the lifetime of the process.
+Single global runtime state (file-scope static in `runtime.c`). Holds all mutable state for the process.
 
 ```c
 typedef struct {
     int initialized;
-    int shutting_down;
     gth_runtime_config_t config;
-    gth_tid_t next_tid;          // Monotonically increasing, starts at 1
-    gth_tid_t current_tid;       // TID of the currently running thread
-    uint64_t context_switches;   // Total context switches since init
-    uint64_t runnable_threads;   // Count of READY threads
-    uint64_t blocked_threads;    // Count of BLOCKED threads
-    uint64_t finished_threads;   // Count of DONE threads
-    size_t last_rr_slot;         // Last slot index picked by Round-Robin scheduler
-    gth_ctx_t scheduler_ctx;     // Caller context, saves/restores caller FP state
-    gth_thread_record_t threads[GTH_MAX_THREADS]; // Thread slot table
+    gth_tid_t next_tid;                           // Monotonically increasing, starts at 1
+    gth_tid_t current_tid;                        // TID of the running thread (0 = host)
+    size_t current_slot;                          // O(1) slot index (GTH_MAX_THREADS = host)
+    uint64_t context_switches;                    // Total context switches since init
+    gth_ctx_t scheduler_ctx;                      // Host/scheduler context
+    const void *sched_stack_bottom;               // Host stack bounds for ASan fiber hooks
+    size_t sched_stack_size;
+    gth_thread_record_t threads[GTH_MAX_THREADS]; // Fixed 128-slot thread table
+    size_t last_rr_slot;                          // Last slot picked (shared by RR and Priority)
 
-    gth_scheduler_mode_t mode;   // NORMAL | RECORD | REPLAY | FUZZ
-    gth_trace_state_t *trace;    // Active trace (NULL if not recording)
-    gth_replay_state_t *replay;  // Active replay (NULL if not replaying)
-    gth_fuzz_state_t *fuzz;      // Active fuzz state (NULL if not fuzzing)
+    gth_scheduler_mode_t mode;                    // NORMAL | RECORD | REPLAY | FUZZ
+    gth_trace_state_t *trace;
+    gth_replay_state_t *replay;
+    gth_fuzz_state_t *fuzz;
 } gth_runtime_state_t;
 ```
 
 ### gth_thread_record_t
 
-One slot per thread, stored in a fixed-size array (128 slots max). The slot index is used as a stable internal identifier across context switches.
+One slot per thread in a fixed 128-slot table (`GTH_MAX_THREADS`). Each slot carries intrusive wait-queue links and a `join_wq` for green threads blocked in `gth_thread_join()`.
 
 ```c
 typedef struct {
     gth_tid_t tid;
-    gth_thread_fn fn;             // Entry point
-    void *arg;                    // User argument
-    void *retval;                 // Return value after DONE
+    gth_thread_fn fn;
+    void *arg;
+    void *retval;
     uint32_t priority;
-    gth_thread_state_t state;     // EMPTY|READY|RUNNING|BLOCKED|DONE|CANCELED
-    gth_ctx_t ctx;                // Saved register context
-    gth_stack_allocation_t stack; // Guard-page protected stack
-    size_t slot_index;            // Stable index into threads[] array
+    gth_thread_state_t state;      // EMPTY|READY|RUNNING|BLOCKED|DONE|CANCELED
+    gth_ctx_t ctx;                 // 72-byte saved register + FP control context
+    gth_stack_allocation_t stack;  // Guard-page protected stack
+    size_t slot_index;
+    uint8_t wait_prev;             // Intrusive wait-queue prev link (0xFF = none)
+    uint8_t wait_next;             // Intrusive wait-queue next link (0xFF = none)
+    gth_wait_queue_t *wait_queue;  // Queue this thread is blocked on, or NULL
+    gth_wait_queue_t join_wq;      // Green threads blocked joining this thread
 } gth_thread_record_t;
 ```
 
 ### gth_ctx_t
 
-CPU register save area for cooperative context switching on x86_64. Contains 8 callee-saved registers (RBX, RBP, R12-R15, RSP, RIP) plus an embedded `_Alignas(64)` FPU state buffer (eliminating dynamic heap allocations and FPU memory leaks). The runtime probes XSAVE and OSXSAVE at init: if both CPU and OS support XSAVE, the buffer holds a full XSAVE area (x87 | SSE | AVX | AVX-512, as enabled by XCR0); otherwise it uses a legacy 512-byte FXSAVE area (SSE/x87 only). XSAVEOPT is avoided because its modified optimization is unreliable in userspace. If the XSAVE area exceeds 16384 bytes, runtime init fails with `GTH_EINTERNAL`.
+72-byte register save area for cooperative switching on Linux x86_64.
+
+Under the System V AMD64 ABI, XMM/YMM/ZMM and x87 data registers are caller-saved. Because switching is cooperative (triggered through a normal C call), the compiler spills any live vector registers before calling `gth_ctx_swap()`. Only callee-saved GP registers (`RBX`, `RBP`, `R12`-`R15`, `RSP`, `RIP`) plus `MXCSR` (4 bytes) and the x87 FPU control word `FCW` (2 bytes) need to be saved.
+
+Trade-off: this avoids a 16 KiB per-thread XSAVE buffer and cuts switch latency to ~33 ns, but it only holds for cooperative switching. Adding asynchronous signal-based preemption later would require full XSAVE/FXSAVE state save on signal entry.
 
 ```c
 typedef struct {
-    void *regs[8];                       // [0]=RBX [1]=RBP [2]=R12 [3]=R13
-                                         // [4]=R14 [5]=R15 [6]=RSP [7]=RIP
-    void *fp_state_area;              // fp_state_buf, or NULL for discarded contexts
-    _Alignas(64) uint8_t fp_state_buf[16384]; // XSAVE area, or FXSAVE area (fallback)
+    void *regs[8];  // [0]=RBX [1]=RBP [2]=R12 [3]=R13
+                    // [4]=R14 [5]=R15 [6]=RSP [7]=RIP
+    uint32_t mxcsr; // SSE control/status register
+    uint16_t fcw;   // x87 FPU control word
+    uint16_t _pad;
 } gth_ctx_t;
 ```
 
 ## Context Switching Flow & ABI Compliance
 
-1. **Yield/block**: Thread calls `gth_thread_yield()` or blocks on a sync primitive.
-2. **State save**: `gth_ctx_swap(&current->ctx, &scheduler_ctx)` saves callee-saved registers into the thread's `gth_ctx_t` and restores the scheduler context.
-3. **Scheduler picks next**: `gth_scheduler_pick_ready_thread_mode()` selects the next READY thread based on the active mode (fair Round-Robin via `last_rr_slot`, priority, trace replay, or fuzz).
-4. **State restore**: `gth_ctx_swap(&scheduler_ctx, &next->ctx)` saves the scheduler state and restores the next thread's registers.
-5. **Thread resumes**: The CPU continues executing the new thread from where it was last saved.
+1. **Yield/block**: Thread calls `gth_thread_yield()` or blocks on a sync primitive or `gth_thread_join()`.
+2. **State save**: `gth_context_switch_to_scheduler()` wraps `gth_ctx_swap(&current->ctx, &scheduler_ctx)` (with `__sanitizer_start_switch_fiber` / `__sanitizer_finish_switch_fiber` when ASan is enabled).
+3. **Scheduler picks next**: `gth_scheduler_pick_ready_thread_mode()` selects the next `READY` thread.
+4. **State restore**: `gth_context_switch_to_thread()` swaps from `scheduler_ctx` to `next->ctx`.
+5. **Thread exit**: `gth_context_thread_trampoline()` wakes `join_wq` waiters and calls `gth_context_switch_to_scheduler(state, NULL)`. Passing `from == NULL` skips saving the dying thread's registers and destroys its ASan fake stack without allocating a dummy context on the thread stack.
 
-First-time thread entry uses `gth_ctx_make()` in assembly (`ctx_x86_64.S`) to set up the initial context. The 64-bit `slot_index` is passed directly in `%rcx` per System V AMD64 ABI standards and stored into `[RSP+8]` on the new stack. RIP points to `gth_context_thread_trampoline(size_t slot_index_arg)`, which calls the user's entry function. The new context's FPU state is seeded with the creator's current state, so the x87 FCW is always valid for the first `xrstor`/`fxrstor`.
+First-time entry uses `gth_ctx_make()` in `src/context/ctx_x86_64.S`. `RSP` starts at `stack_top - 16` (16-byte aligned), storing the C trampoline pointer and 64-bit `slot_index` on the new stack, and seeding `MXCSR` and `FCW` from the creator.
 
 ## Thread Lifecycle
 
@@ -128,110 +137,63 @@ EMPTY -> READY -> RUNNING -> DONE
 ```
 
 - **EMPTY**: Slot is free.
-- **READY**: In the scheduler's ready queue, waiting for a time quantum.
-- **RUNNING**: Currently executing on the CPU.
-- **BLOCKED**: Waiting on a sync primitive (mutex, semaphore, condition, join).
-- **DONE**: Thread function returned. Retval stored. Can be joined once.
-- **CANCELED**: Marked for cancellation. Terminates at next scheduling point.
+- **READY**: Eligible to run.
+- **RUNNING**: Currently executing.
+- **BLOCKED**: Linked into a mutex, semaphore, condvar, or join wait queue.
+- **DONE**: Entry function returned; `retval` stored until joined once.
+- **CANCELED**: Unlinked from any wait queue; `join_wq` waiters woken; self-cancel exits immediately to the scheduler.
 
 ## Scheduler Modes
 
-The scheduler supports four operating modes, selected at runtime:
-
 | Mode | Description |
 |------|-------------|
-| **NORMAL** | Standard round-robin or priority scheduling. |
-| **RECORD** | Normal scheduling, but all events are captured to a trace file. |
-| **REPLAY** | Scheduling decisions are driven by a previously recorded trace. |
-| **FUZZ** | Scheduling is perturbed by a PRNG to explore different interleavings. |
+| **NORMAL** | Round-Robin or Priority (with round-robin tie-breaking among equal priorities). |
+| **RECORD** | Normal scheduling while writing events to a `GTR2` trace file. |
+| **REPLAY** | Context-switch decisions driven by a recorded trace file. |
+| **FUZZ** | Perturbs scheduling decisions with a deterministic PRNG (`enable_schedule_fuzzing = 1`). |
 
-## Synchronization Primitives & Lost-Wakeup Prevention
+## Synchronization Primitives & Intrusive Wait Queues
 
-All sync objects are opaque, inline-allocated structs (no heap allocation). They use the runtime's internal thread-blocking mechanism with atomic state updates to guarantee lost-wakeup immunity.
+All sync objects (`gth_mutex_t`, `gth_sem_t`, `gth_cond_t`) store their state inline in opaque structs with no heap allocation. Wait queues are 3-byte intrusive doubly-linked FIFO heads (`head`, `tail`, `count`) over thread slot indices, with `wait_prev`/`wait_next`/`wait_queue` stored on `gth_thread_record_t`.
 
-| Primitive | Operations | Blocking Semantics & Race Invariants |
-|-----------|------------|--------------------------------------|
-| **Mutex** | lock, trylock, unlock, destroy | Blocks on lock contention. `gth_wq_is_full()` bounds checks prevent silent queue drops. Main thread (TID 0) non-blocking locks supported. |
-| **Semaphore** | init, wait, post, destroy | Counting semaphore. Candidate threads mark state as `GTH_THREAD_BLOCKED` before enqueuing to prevent lost wakeup races. `UINT32_MAX` overflow checks. `gth_sem_destroy()` verifies `!gth_wq_is_empty()`. |
-| **Condition Variable** | wait, signal, broadcast, destroy | Atomically transitions thread to `GTH_THREAD_BLOCKED` prior to releasing mutex, ensuring interleaved signals unblock waiters cleanly. |
+Because a thread can block on at most one wait queue at a time, this gives:
+- Full capacity up to `GTH_MAX_THREADS` (128) with no fixed per-primitive array cap.
+- O(1) enqueue, O(1) FIFO dequeue, and O(1) unlink on `gth_thread_cancel()`.
 
-When a thread blocks on a sync primitive:
-1. Its state transitions from `GTH_THREAD_RUNNING` to `GTH_THREAD_BLOCKED` *before* context swapping or queue publication.
-2. The scheduler is invoked to pick the next `GTH_THREAD_READY` thread.
-3. When the primitive is unblocked/signaled, `gth_thread_unblock_slot()` transitions the thread back to `GTH_THREAD_READY`.
+| Primitive | Operations | Semantics |
+|-----------|------------|-----------|
+| **Mutex** | init, lock, trylock, unlock, destroy | Non-recursive (self-relock returns `GTH_EBUSY`). Strict owner check on unlock, including host `main()` (TID 0). |
+| **Semaphore** | init, wait, post, destroy | FIFO wakeup, `UINT32_MAX` overflow check, cancel unlinks waiter so `post` never drops a token. |
+| **Condition Variable** | init, wait, signal, broadcast, destroy | Releases mutex before blocking, re-acquires on wakeup. |
+| **Join** | `gth_thread_join()` | Host (`current_tid == 0`) drives the scheduler; green threads block on `target->join_wq`. |
 
 ## Trace / Replay / Fuzz System
 
-### Trace Recording & Resource Safety
+### Trace Recording (`GTR2`)
 
-When `gth_trace_start()` is called, the runtime enters RECORD mode. Every scheduling decision, context switch, and synchronization event is captured to a binary trace file.
-
-- **Double-Close Safety**: Trace cleanup sets `state->trace->file = NULL` immediately following `fclose()` to prevent invalid handle double-free bugs during runtime shutdown.
-- **Trace file format (v2)**:
-  - 32-byte header: magic ("GTR2"), version, creation time, timestamp frequency.
-  - 32-byte event records: timestamp, event type, TID, slot index, event data, FNV-1a checksum.
-
-Buffered writes (256 records per flush) minimize I/O overhead.
+`gth_trace_start()` switches the scheduler to `GTH_MODE_RECORD` and buffers 32-byte records (256 per flush) with FNV-1a checksums behind a 32-byte header. `gth_trace_stop()` flushes, closes the file, and returns to `GTH_MODE_NORMAL`.
 
 ### Deterministic Replay
 
-`gth_replay_from()` loads a trace file and enters REPLAY mode. The scheduler selects threads based on the recorded event sequence rather than the normal scheduling policy. This allows exact reproduction of a previously observed execution.
-
-Divergence detection: if the runtime attempts to consume an event that does not match the expected type/TID, the replay is marked as diverged (`GTH_ENOTFOUND`).
+`gth_replay_from()` validates the header, rejects trailing partial record bytes, verifies every record checksum, and switches to `GTH_MODE_REPLAY`. If a recorded `CONTEXT_SWITCH` targets a thread that is missing or not runnable, replay marks `diverged = 1` (inspectable via `gth_replay_get_stats()`).
 
 ### Schedule Fuzzing
 
-Fuzz mode uses an xorshift128+ PRNG to randomly perturb scheduling decisions. The perturbation rate is configurable (0-100%). Seed initialization uses pure SplitMix64 mixing without non-deterministic `rdtsc` timestamp XOR contamination, guaranteeing exact execution reproducibility across runs with identical seeds.
+Enabled by setting `config.enable_schedule_fuzzing = 1` (with optional `config.replay_seed`) before `gth_runtime_init()`. Uses Vigna xorshift128+ seeded with SplitMix64, unbiased rejection sampling for both the perturbation roll and alternative-thread selection, and a 5-decision warmup window.
 
 ## Memory Management
 
-- **Thread stacks**: Each thread gets a stack allocated via `mmap` with a guard page (`mprotect` PROT_NONE) to detect overflow. System `sysconf(_SC_PAGESIZE)` is cached at startup to optimize allocation speed. Upper stack limit is bounded by `GTH_MAX_STACK_SIZE` (64 MiB).
-- **Thread table**: Fixed-size array of 128 slots (`GTH_MAX_THREADS`) with static structural alignment driven by `gth_ctx_t` (`_Alignas(64)`).
-- **Sync objects**: All storage is inline within opaque structs. No heap allocation.
-- **Trace buffers**: Heap-allocated during trace recording, safely freed on stop.
+- **Thread stacks**: `mmap` + 1 `PROT_NONE` guard page (`mprotect`), cached `sysconf(_SC_PAGESIZE)`. Stack size validated in `[16 KiB, 64 MiB]` at `gth_runtime_init()`.
+- **Thread table**: Fixed 128-slot static array (`~18 KiB` total BSS).
+- **Sync objects**: Inline opaque storage, zero heap allocations.
+- **Trace/replay/fuzz state**: Heap-allocated only while active and freed on stop or `gth_runtime_shutdown()`.
 
-## Build Instructions
-
-### Prerequisites
-
-- Linux x86_64
-- C compiler with C17 support (GCC or Clang)
-- CMake >= 3.20
-- CMocka development package (`libcmocka-dev`)
-- clang-format (optional, for formatting)
-
-### Build
+## Build & Test
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-```
-
-### Run Tests
-
-```bash
 ctest --test-dir build --output-on-failure
 ```
 
-### Run Examples
-
-```bash
-./build/basic_threads
-./build/sync_demo
-./build/trace_replay
-```
-
-### Sanitizers
-
-AddressSanitizer and UndefinedBehaviorSanitizer are enabled by default in Debug builds. Disable with:
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DGTHREADS_ENABLE_SANITIZERS=OFF
-```
-
-### Format
-
-```bash
-cmake --build build --target format
-cmake --build build --target format-check
-```
+Debug builds enable ASan and UBSan by default (`-DGTHREADS_ENABLE_SANITIZERS=OFF` to disable). Formatting is checked with `cmake --build build --target format-check`.

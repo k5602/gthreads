@@ -6,8 +6,6 @@
 
 #include "runtime_state.h"
 
-#define GTH_MAX_STACK_SIZE (64U * 1024U * 1024U)
-
 static size_t gth_page_size(void)
 {
     static size_t cached_page_size = 0U;
@@ -61,7 +59,7 @@ gth_status_t gth_stack_allocate(size_t stack_size_bytes, gth_stack_allocation_t 
         return GTH_EINTERNAL;
     }
 
-    if (stack_size_bytes < 16U * 1024U || stack_size_bytes > GTH_MAX_STACK_SIZE)
+    if (stack_size_bytes < GTH_MIN_STACK_SIZE || stack_size_bytes > GTH_MAX_STACK_SIZE)
     {
         return GTH_EINVAL;
     }

@@ -528,3 +528,132 @@ void test_scheduler_mode_transitions(void **state)
     rc = gth_runtime_shutdown();
     assert_int_equal(rc, GTH_OK);
 }
+
+static void *yielding_order_worker(void *arg)
+{
+    uint64_t *log = (uint64_t *)arg;
+    for (int i = 0; i < 4; ++i)
+    {
+        *log = (*log * 131U) + gth_thread_self();
+        gth_thread_yield();
+    }
+    return NULL;
+}
+
+void test_fuzz_public_api_config_and_stats(void **state)
+{
+    (void)state;
+
+    uint64_t sig[2] = {0U, 0U};
+
+    for (int run = 0; run < 2; ++run)
+    {
+        gth_runtime_config_t cfg = gth_test_make_rr_config(777U);
+        cfg.enable_schedule_fuzzing = 1;
+
+        assert_int_equal(gth_runtime_init(&cfg), GTH_OK);
+        assert_int_equal(gth_fuzz_set_rate(101U), GTH_EINVAL);
+        assert_int_equal(gth_fuzz_set_rate(100U), GTH_OK);
+
+        gth_tid_t tids[3] = {0};
+        for (int i = 0; i < 3; ++i)
+        {
+            assert_int_equal(gth_thread_create(&tids[i], NULL, yielding_order_worker, &sig[run]),
+                             GTH_OK);
+        }
+
+        for (int i = 0; i < 3; ++i)
+        {
+            assert_int_equal(gth_thread_join(tids[i], NULL), GTH_OK);
+        }
+
+        gth_fuzz_stats_t fstats;
+        assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_OK);
+        assert_true(fstats.decision_count > 5U);
+        assert_int_equal(fstats.perturbation_rate, 100U);
+
+        assert_int_equal(gth_runtime_shutdown(), GTH_OK);
+    }
+
+    assert_int_equal(sig[0], sig[1]);
+}
+
+void test_replay_end_to_end_and_divergence(void **state)
+{
+    (void)state;
+
+    gth_runtime_config_t cfg = gth_test_make_rr_config(300U);
+    uint64_t sig_rec = 0U;
+    uint64_t sig_rep = 0U;
+    gth_tid_t t1 = 0U;
+    gth_tid_t t2 = 0U;
+
+    (void)remove(TEST_TRACE_FILE);
+
+    /* Record 2-thread workload */
+    assert_int_equal(gth_runtime_init(&cfg), GTH_OK);
+    assert_int_equal(gth_trace_start(TEST_TRACE_FILE), GTH_OK);
+    assert_int_equal(gth_thread_create(&t1, NULL, yielding_order_worker, &sig_rec), GTH_OK);
+    assert_int_equal(gth_thread_create(&t2, NULL, yielding_order_worker, &sig_rec), GTH_OK);
+    assert_int_equal(gth_thread_join(t1, NULL), GTH_OK);
+    assert_int_equal(gth_thread_join(t2, NULL), GTH_OK);
+    assert_int_equal(gth_trace_stop(), GTH_OK);
+    assert_int_equal(gth_runtime_shutdown(), GTH_OK);
+
+    /* Exact replay matches without divergence */
+    assert_int_equal(gth_runtime_init(&cfg), GTH_OK);
+    assert_int_equal(gth_replay_from(TEST_TRACE_FILE), GTH_OK);
+    assert_int_equal(gth_thread_create(&t1, NULL, yielding_order_worker, &sig_rep), GTH_OK);
+    assert_int_equal(gth_thread_create(&t2, NULL, yielding_order_worker, &sig_rep), GTH_OK);
+    assert_int_equal(gth_thread_join(t1, NULL), GTH_OK);
+    assert_int_equal(gth_thread_join(t2, NULL), GTH_OK);
+
+    gth_replay_stats_t rstats;
+    assert_int_equal(gth_replay_get_stats(&rstats), GTH_OK);
+    assert_int_equal(rstats.diverged, 0);
+    assert_true(rstats.current_idx > 0U);
+    assert_int_equal(sig_rec, sig_rep);
+    assert_int_equal(gth_runtime_shutdown(), GTH_OK);
+
+    /* Mismatched replay (missing thread 2) detects divergence */
+    assert_int_equal(gth_runtime_init(&cfg), GTH_OK);
+    assert_int_equal(gth_replay_from(TEST_TRACE_FILE), GTH_OK);
+    assert_int_equal(gth_thread_create(&t1, NULL, yielding_order_worker, &sig_rep), GTH_OK);
+    assert_int_equal(gth_thread_join(t1, NULL), GTH_EBUSY);
+    assert_int_equal(gth_replay_get_stats(&rstats), GTH_OK);
+    assert_int_equal(rstats.diverged, 1);
+    assert_int_equal(gth_runtime_shutdown(), GTH_OK);
+
+    (void)remove(TEST_TRACE_FILE);
+}
+
+void test_trace_and_replay_clean_up_fuzz_mode(void **state)
+{
+    (void)state;
+
+    gth_runtime_config_t cfg = gth_test_make_rr_config(301U);
+    cfg.enable_schedule_fuzzing = 1;
+    gth_fuzz_stats_t fstats;
+
+    (void)remove(TEST_TRACE_FILE);
+
+    assert_int_equal(gth_runtime_init(&cfg), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_OK);
+
+    /* Starting trace while fuzzing must tear down the fuzzer. */
+    assert_int_equal(gth_trace_start(TEST_TRACE_FILE), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_ESTATE);
+    assert_int_equal(gth_trace_stop(), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_ESTATE);
+
+    /* Fuzz -> replay -> fuzz must remain clean and mutually exclusive. */
+    assert_int_equal(gth_scheduler_set_mode(GTH_MODE_FUZZ), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_OK);
+    assert_int_equal(gth_replay_from(TEST_TRACE_FILE), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_ESTATE);
+    assert_int_equal(gth_scheduler_set_mode(GTH_MODE_FUZZ), GTH_OK);
+    assert_int_equal(gth_fuzz_get_stats(&fstats), GTH_OK);
+
+    assert_int_equal(gth_runtime_shutdown(), GTH_OK);
+    (void)remove(TEST_TRACE_FILE);
+}
